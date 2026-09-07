@@ -30,4 +30,5 @@ jobs:
 
       - name: Terraform Init & Apply
         run: |
+          terraform init --reconfigure
           terraform destroy -auto-approve
