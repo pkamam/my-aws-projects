@@ -30,7 +30,7 @@ variable "bucket_name" {
 # Terraform manages the existing bucket.
 # --------------------------------------------------
 
-resource "aws_s3_bucket" "web_bucket" {
+resource "aws_s3_bucket" "website_bucket" {
   bucket        = var.bucket_name
   force_destroy = false
 
@@ -49,7 +49,7 @@ resource "aws_s3_bucket" "web_bucket" {
 # --------------------------------------------------
 
 resource "aws_s3_bucket_public_access_block" "block_public" {
-  bucket = aws_s3_bucket.web_bucket.id
+  bucket = aws_s3_bucket.website_bucket.id
 
   block_public_acls       = true
   block_public_policy     = true
@@ -115,7 +115,7 @@ resource "aws_cloudfront_distribution" "website_cdn" {
   default_root_object = "index.html"
 
   origin {
-    domain_name              = aws_s3_bucket.web_bucket.bucket_regional_domain_name
+    domain_name              = aws_s3_bucket.website_bucket.bucket_regional_domain_name
     origin_id                = "frozen-yogurt-s3-origin"
     origin_access_control_id = aws_cloudfront_origin_access_control.s3_oac.id
 
@@ -192,7 +192,7 @@ data "aws_iam_policy_document" "cloudfront_s3_access" {
     ]
 
     resources = [
-      "${aws_s3_bucket.web_bucket.arn}/*"
+      "${aws_s3_bucket.website_bucket.arn}/*"
     ]
 
     condition {
@@ -207,7 +207,7 @@ data "aws_iam_policy_document" "cloudfront_s3_access" {
 }
 
 resource "aws_s3_bucket_policy" "allow_cloudfront" {
-  bucket = aws_s3_bucket.web_bucket.id
+  bucket = aws_s3_bucket.website_bucket.id
   policy = data.aws_iam_policy_document.cloudfront_s3_access.json
 }
 
@@ -229,7 +229,7 @@ moved {
 
 output "s3_bucket_name" {
   description = "Existing private S3 bucket name"
-  value       = aws_s3_bucket.web_bucket.bucket
+  value       = aws_s3_bucket.website_bucket.bucket
 }
 
 output "cloudfront_domain_name" {
@@ -254,6 +254,6 @@ output "cloudfront_distribution_id" {
 
 output "s3_object_path" {
   description = "Application index file in S3"
-  value       = "s3://${aws_s3_bucket.web_bucket.bucket}/frozenyogurtshop/index.html"
+  value       = "s3://${aws_s3_bucket.website_bucket.bucket}/frozenyogurtshop/index.html"
 }
 
