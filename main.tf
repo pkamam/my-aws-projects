@@ -19,53 +19,23 @@ provider "aws" {
 # --------------------------------------------------
 
 variable "bucket_name" {
-  description = "Globally unique S3 bucket name"
+  description = "Existing S3 bucket containing the website"
   type        = string
   default     = "pkamam-static-website-bucket-2026"
 }
 
-variable "instance_type" {
-  description = "EC2 instance type"
-  type        = string
-  default     = "t3.micro"
-}
-
 # --------------------------------------------------
-# DATA SOURCES
+# EXISTING S3 BUCKET
+# Keep the existing Terraform resource address so
+# Terraform manages the existing bucket.
 # --------------------------------------------------
 
-data "aws_availability_zones" "available" {
-  state = "available"
-}
+resource "aws_s3_bucket" "web_bucket" {
+  bucket        = var.bucket_name
+  force_destroy = false
 
-data "aws_ami" "amazon_linux" {
-  most_recent = true
-  owners      = ["amazon"]
-
-  filter {
-    name   = "name"
-    values = ["al2023-ami-*-x86_64"]
-  }
-
-  filter {
-    name   = "architecture"
-    values = ["x86_64"]
-  }
-
-  filter {
-    name   = "virtualization-type"
-    values = ["hvm"]
-  }
-}
-
-locals {
-  availability_zones = slice(
-    data.aws_availability_zones.available.names,
-    0,
-    2
-  )
-
-  common_tags = {
+  tags = {
+    Name        = "static-website-bucket"
     Project     = "StaticWebsite"
     Environment = "Learning"
     ManagedBy   = "Terraform"
@@ -73,292 +43,13 @@ locals {
 }
 
 # --------------------------------------------------
-# VPC
+# S3 BLOCK PUBLIC ACCESS
+# The bucket remains private.
+# CloudFront accesses objects through OAC.
 # --------------------------------------------------
 
-resource "aws_vpc" "main_vpc" {
-  cidr_block           = "10.0.0.0/16"
-  enable_dns_support   = true
-  enable_dns_hostnames = true
-
-  tags = merge(local.common_tags, {
-    Name = "static-site-vpc"
-  })
-}
-
-# --------------------------------------------------
-# PUBLIC SUBNETS
-# --------------------------------------------------
-
-resource "aws_subnet" "public_subnet_1" {
-  vpc_id                  = aws_vpc.main_vpc.id
-  cidr_block              = "10.0.1.0/24"
-  availability_zone       = local.availability_zones[0]
-  map_public_ip_on_launch = true
-
-  tags = merge(local.common_tags, {
-    Name = "static-site-public-subnet-1"
-  })
-}
-
-resource "aws_subnet" "public_subnet_2" {
-  vpc_id                  = aws_vpc.main_vpc.id
-  cidr_block              = "10.0.2.0/24"
-  availability_zone       = local.availability_zones[1]
-  map_public_ip_on_launch = true
-
-  tags = merge(local.common_tags, {
-    Name = "static-site-public-subnet-2"
-  })
-}
-
-# --------------------------------------------------
-# INTERNET GATEWAY
-# --------------------------------------------------
-
-resource "aws_internet_gateway" "igw" {
-  vpc_id = aws_vpc.main_vpc.id
-
-  tags = merge(local.common_tags, {
-    Name = "static-site-igw"
-  })
-}
-
-# --------------------------------------------------
-# ROUTE TABLE
-# --------------------------------------------------
-
-resource "aws_route_table" "public_rt" {
-  vpc_id = aws_vpc.main_vpc.id
-
-  route {
-    cidr_block = "0.0.0.0/0"
-    gateway_id = aws_internet_gateway.igw.id
-  }
-
-  tags = merge(local.common_tags, {
-    Name = "static-site-public-rt"
-  })
-}
-
-resource "aws_route_table_association" "public_rta_1" {
-  subnet_id      = aws_subnet.public_subnet_1.id
-  route_table_id = aws_route_table.public_rt.id
-}
-
-resource "aws_route_table_association" "public_rta_2" {
-  subnet_id      = aws_subnet.public_subnet_2.id
-  route_table_id = aws_route_table.public_rt.id
-}
-
-# --------------------------------------------------
-# ALB SECURITY GROUP
-# --------------------------------------------------
-
-resource "aws_security_group" "alb_sg" {
-  name        = "static-site-alb-sg"
-  description = "Allow HTTP traffic to the ALB"
-  vpc_id      = aws_vpc.main_vpc.id
-
-  ingress {
-    description = "HTTP from internet"
-    from_port   = 80
-    to_port     = 80
-    protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]
-  }
-
-  egress {
-    from_port   = 0
-    to_port     = 0
-    protocol    = "-1"
-    cidr_blocks = ["0.0.0.0/0"]
-  }
-
-  tags = merge(local.common_tags, {
-    Name = "static-site-alb-sg"
-  })
-}
-
-# --------------------------------------------------
-# EC2 SECURITY GROUP
-# Only ALB can access EC2 on port 80
-# --------------------------------------------------
-
-resource "aws_security_group" "ec2_sg" {
-  name        = "static-site-ec2-sg"
-  description = "Allow HTTP traffic only from ALB"
-  vpc_id      = aws_vpc.main_vpc.id
-
-  ingress {
-    description     = "HTTP from ALB"
-    from_port       = 80
-    to_port         = 80
-    protocol        = "tcp"
-    security_groups = [aws_security_group.alb_sg.id]
-  }
-
-  egress {
-    from_port   = 0
-    to_port     = 0
-    protocol    = "-1"
-    cidr_blocks = ["0.0.0.0/0"]
-  }
-
-  tags = merge(local.common_tags, {
-    Name = "static-site-ec2-sg"
-  })
-}
-
-# --------------------------------------------------
-# EC2 INSTANCE
-# --------------------------------------------------
-
-resource "aws_instance" "website_server" {
-  ami                         = data.aws_ami.amazon_linux.id
-  instance_type               = var.instance_type
-  subnet_id                   = aws_subnet.public_subnet_1.id
-  vpc_security_group_ids      = [aws_security_group.ec2_sg.id]
-  associate_public_ip_address = true
-
-  user_data = <<-EOF
-    #!/bin/bash
-    dnf update -y
-    dnf install -y httpd
-
-    systemctl enable httpd
-    systemctl start httpd
-
-    mkdir -p /var/www/html/frozenyogurtshop
-
-    cat > /var/www/html/index.html <<'HTML'
-    <!DOCTYPE html>
-    <html>
-    <head><title>My AWS Website</title></head>
-    <body>
-      <h1>Welcome to my AWS website!</h1>
-      <p>Served by Amazon Linux EC2, Apache, ALB and CloudFront.</p>
-    </body>
-    </html>
-    HTML
-
-    cat > /var/www/html/frozenyogurtshop/index.html <<'HTML'
-    <!DOCTYPE html>
-    <html>
-    <head>
-      <title>Frozen Yogurt Shop</title>
-      <style>
-        body {
-          font-family: Arial, sans-serif;
-          text-align: center;
-          background: #fff0f5;
-          padding: 50px;
-        }
-        h1 { color: #d63384; }
-      </style>
-    </head>
-    <body>
-      <h1>Welcome to Frozen Yogurt Shop!</h1>
-      <p>Delicious frozen yogurt served fresh.</p>
-      <p>Hosted on AWS using Terraform.</p>
-    </body>
-    </html>
-    HTML
-
-    echo "healthy" > /var/www/html/health.html
-  EOF
-
-  tags = merge(local.common_tags, {
-    Name = "static-site-web-server"
-  })
-}
-
-# --------------------------------------------------
-# APPLICATION LOAD BALANCER
-# --------------------------------------------------
-
-resource "aws_lb" "external_alb" {
-  name               = "static-site-alb"
-  internal           = false
-  load_balancer_type = "application"
-
-  security_groups = [
-    aws_security_group.alb_sg.id
-  ]
-
-  subnets = [
-    aws_subnet.public_subnet_1.id,
-    aws_subnet.public_subnet_2.id
-  ]
-
-  tags = merge(local.common_tags, {
-    Name = "static-site-alb"
-  })
-}
-
-# --------------------------------------------------
-# TARGET GROUP
-# --------------------------------------------------
-
-resource "aws_lb_target_group" "website_tg" {
-  name        = "static-site-targets"
-  port        = 80
-  protocol    = "HTTP"
-  vpc_id      = aws_vpc.main_vpc.id
-  target_type = "instance"
-
-  health_check {
-    enabled             = true
-    path                = "/health.html"
-    protocol            = "HTTP"
-    matcher             = "200"
-    interval            = 30
-    healthy_threshold   = 2
-    unhealthy_threshold = 3
-  }
-
-  tags = merge(local.common_tags, {
-    Name = "static-site-target-group"
-  })
-}
-
-resource "aws_lb_target_group_attachment" "website_attachment" {
-  target_group_arn = aws_lb_target_group.website_tg.arn
-  target_id        = aws_instance.website_server.id
-  port             = 80
-}
-
-# --------------------------------------------------
-# ALB LISTENER
-# --------------------------------------------------
-
-resource "aws_lb_listener" "http_listener" {
-  load_balancer_arn = aws_lb.external_alb.arn
-  port              = 80
-  protocol          = "HTTP"
-
-  default_action {
-    type             = "forward"
-    target_group_arn = aws_lb_target_group.website_tg.arn
-  }
-}
-
-# --------------------------------------------------
-# PRIVATE S3 BUCKET
-# For storing website assets in a later step
-# --------------------------------------------------
-
-resource "aws_s3_bucket" "website_bucket" {
-  bucket        = var.bucket_name
-  force_destroy = false
-
-  tags = merge(local.common_tags, {
-    Name = "static-website-bucket"
-  })
-}
-
-resource "aws_s3_bucket_public_access_block" "website_bucket_block" {
-  bucket = aws_s3_bucket.website_bucket.id
+resource "aws_s3_bucket_public_access_block" "block_public" {
+  bucket = aws_s3_bucket.web_bucket.id
 
   block_public_acls       = true
   block_public_policy     = true
@@ -367,32 +58,74 @@ resource "aws_s3_bucket_public_access_block" "website_bucket_block" {
 }
 
 # --------------------------------------------------
+# CLOUDFRONT ORIGIN ACCESS CONTROL (OAC)
+# CloudFront signs requests to S3 using SigV4.
+# --------------------------------------------------
+
+resource "aws_cloudfront_origin_access_control" "s3_oac" {
+  name                              = "frozen-yogurt-s3-oac"
+  description                       = "OAC for private Frozen Yogurt Shop S3 bucket"
+  origin_access_control_origin_type = "s3"
+  signing_behavior                  = "always"
+  signing_protocol                  = "sigv4"
+}
+
+# --------------------------------------------------
+# CLOUDFRONT FUNCTION
+# Rewrite:
+# /frozenyogurtshop
+# /frozenyogurtshop/
+# To:
+# /frozenyogurtshop/index.html
+# --------------------------------------------------
+
+resource "aws_cloudfront_function" "website_rewrite" {
+  name    = "frozen-yogurt-shop-url-rewrite"
+  runtime = "cloudfront-js-2.0"
+  comment = "Rewrite Frozen Yogurt Shop directory URL to index.html"
+  publish = true
+
+  code = <<-EOT
+    function handler(event) {
+        var request = event.request;
+
+        if (
+            request.uri === "/frozenyogurtshop" ||
+            request.uri === "/frozenyogurtshop/"
+        ) {
+            request.uri = "/frozenyogurtshop/index.html";
+        }
+
+        return request;
+    }
+  EOT
+}
+
+# --------------------------------------------------
 # CLOUDFRONT DISTRIBUTION
-# ALB is the CloudFront origin
+# S3 is the origin. No ALB or EC2 is required.
 # --------------------------------------------------
 
 resource "aws_cloudfront_distribution" "website_cdn" {
   enabled         = true
   is_ipv6_enabled = true
-  comment         = "CloudFront distribution for static website"
+  comment         = "CloudFront distribution for Frozen Yogurt Shop"
   price_class     = "PriceClass_100"
 
+  default_root_object = "index.html"
+
   origin {
-    domain_name = aws_lb.external_alb.dns_name
-    origin_id   = "alb-origin"
+    domain_name              = aws_s3_bucket.web_bucket.bucket_regional_domain_name
+    origin_id                = "frozen-yogurt-s3-origin"
+    origin_access_control_id = aws_cloudfront_origin_access_control.s3_oac.id
 
-    custom_origin_config {
-      http_port              = 80
-      https_port             = 443
-      origin_protocol_policy = "http-only"
-
-      origin_ssl_protocols = ["TLSv1.2"]
+    s3_origin_config {
+      origin_access_identity = ""
     }
   }
 
   default_cache_behavior {
-    target_origin_id = "alb-origin"
-
+    target_origin_id       = "frozen-yogurt-s3-origin"
     viewer_protocol_policy = "redirect-to-https"
 
     allowed_methods = [
@@ -406,15 +139,14 @@ resource "aws_cloudfront_distribution" "website_cdn" {
       "HEAD"
     ]
 
-    forwarded_values {
-      query_string = false
-
-      cookies {
-        forward = "none"
-      }
-    }
+    cache_policy_id = "658327ea-f89d-4fab-a63d-7e88639e58f6"
 
     compress = true
+
+    function_association {
+      event_type   = "viewer-request"
+      function_arn = aws_cloudfront_function.website_rewrite.arn
+    }
   }
 
   restrictions {
@@ -427,35 +159,101 @@ resource "aws_cloudfront_distribution" "website_cdn" {
     cloudfront_default_certificate = true
   }
 
-  tags = local.common_tags
+  depends_on = [
+    aws_s3_bucket_public_access_block.block_public
+  ]
+
+  tags = {
+    Name        = "frozen-yogurt-cloudfront"
+    Project     = "StaticWebsite"
+    Environment = "Learning"
+    ManagedBy   = "Terraform"
+  }
+}
+
+# --------------------------------------------------
+# S3 BUCKET POLICY
+# Allow ONLY this CloudFront distribution to read
+# objects from the private S3 bucket.
+# --------------------------------------------------
+
+data "aws_iam_policy_document" "cloudfront_s3_access" {
+  statement {
+    sid    = "AllowCloudFrontServicePrincipalReadOnly"
+    effect = "Allow"
+
+    principals {
+      type        = "Service"
+      identifiers = ["cloudfront.amazonaws.com"]
+    }
+
+    actions = [
+      "s3:GetObject"
+    ]
+
+    resources = [
+      "${aws_s3_bucket.web_bucket.arn}/*"
+    ]
+
+    condition {
+      test     = "StringEquals"
+      variable = "AWS:SourceArn"
+
+      values = [
+        aws_cloudfront_distribution.website_cdn.arn
+      ]
+    }
+  }
+}
+
+resource "aws_s3_bucket_policy" "allow_cloudfront" {
+  bucket = aws_s3_bucket.web_bucket.id
+  policy = data.aws_iam_policy_document.cloudfront_s3_access.json
+}
+
+# --------------------------------------------------
+# STATE MIGRATION
+# Preserve the existing bucket policy state address.
+# Avoid Terraform treating the old policy as a
+# completely separate resource.
+# --------------------------------------------------
+
+moved {
+  from = aws_s3_bucket_policy.allow_vpce_only
+  to   = aws_s3_bucket_policy.allow_cloudfront
 }
 
 # --------------------------------------------------
 # OUTPUTS
 # --------------------------------------------------
 
-output "alb_dns_name" {
-  description = "Application Load Balancer DNS name"
-  value       = aws_lb.external_alb.dns_name
+output "s3_bucket_name" {
+  description = "Existing private S3 bucket name"
+  value       = aws_s3_bucket.web_bucket.bucket
 }
 
-output "alb_website_url" {
-  description = "Direct ALB website URL"
-  value       = "http://${aws_lb.external_alb.dns_name}"
+output "cloudfront_domain_name" {
+  description = "CloudFront distribution domain"
+  value       = aws_cloudfront_distribution.website_cdn.domain_name
 }
 
 output "cloudfront_url" {
-  description = "CloudFront website URL"
+  description = "CloudFront HTTPS distribution URL"
   value       = "https://${aws_cloudfront_distribution.website_cdn.domain_name}"
 }
 
-output "instance_id" {
-  description = "Website EC2 instance ID"
-  value       = aws_instance.website_server.id
+output "cloudfront_application_url" {
+  description = "Final Frozen Yogurt Shop application URL"
+  value       = "https://${aws_cloudfront_distribution.website_cdn.domain_name}/frozenyogurtshop"
 }
 
-output "s3_bucket_name" {
-  description = "Private S3 bucket name"
-  value       = aws_s3_bucket.website_bucket.bucket
+output "cloudfront_distribution_id" {
+  description = "CloudFront distribution ID"
+  value       = aws_cloudfront_distribution.website_cdn.id
+}
+
+output "s3_object_path" {
+  description = "Application index file in S3"
+  value       = "s3://${aws_s3_bucket.web_bucket.bucket}/frozenyogurtshop/index.html"
 }
 
