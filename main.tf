@@ -3,8 +3,8 @@ provider "aws" {
 }
 
 variable "bucket_name" {
-  type        = string
-  default     = "pkamam-static-website-bucket-2026" # Ensure this is globally unique!
+  type    = string
+  default = "pkamam-static-website-bucket-2026" # Ensure this is globally unique!
 }
 
 resource "aws_vpc" "main" {
