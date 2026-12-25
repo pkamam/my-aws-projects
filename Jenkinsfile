@@ -1,68 +1,49 @@
+```groovy
 pipeline {
     agent any
 
     options {
         timestamps()
-        timeout(time: 60, unit: 'MINUTES')
-        skipDefaultCheckout(true)
         disableConcurrentBuilds()
+        timeout(time: 60, unit: 'MINUTES')
     }
 
     parameters {
         choice(
             name: 'ACTION',
             choices: ['CREATE', 'DESTROY'],
-            description: 'CREATE CloudFront infrastructure or DESTROY CloudFront infrastructure while retaining the S3 bucket and application files.'
+            description: 'Choose CREATE or DESTROY infrastructure'
         )
     }
 
     environment {
         AWS_DEFAULT_REGION = 'us-east-1'
         TF_DIR = '.'
-        TF_PLAN = 'tfplan'
-        S3_BUCKET = 'pkamam-static-website-bucket-2026'
-        S3_OBJECT_KEY = 'frozenyogurtshop/index.html'
     }
 
     stages {
 
-        stage('Git Checkout') {
+        stage('Checkout') {
             steps {
-                echo 'Checking out source code from GitHub...'
                 checkout scm
+            }
+        }
 
+        stage('Terraform Version') {
+            steps {
                 sh '''
-                    echo "Current directory:"
-                    pwd
-
-                    echo "Repository files:"
-                    ls -la
-
-                    echo "Git commit:"
-                    git log -1 --oneline
+                    set -e
+                    terraform version
+                    aws --version
                 '''
             }
         }
 
-        stage('Check Prerequisites') {
+        stage('AWS Identity') {
             steps {
                 sh '''
                     set -e
-
-                    echo "Checking Terraform..."
-                    terraform version
-
-                    echo "Checking AWS CLI..."
-                    aws --version
-
-                    echo "Checking AWS identity..."
                     aws sts get-caller-identity
-
-                    echo "Checking Terraform files..."
-                    test -f main.tf
-                    test -f backend.tf
-
-                    echo "Prerequisites check completed."
                 '''
             }
         }
@@ -78,7 +59,7 @@ pipeline {
             }
         }
 
-        stage('Terraform Format Check') {
+        stage('Terraform Format') {
             steps {
                 dir("${TF_DIR}") {
                     sh '''
@@ -100,118 +81,95 @@ pipeline {
             }
         }
 
-        stage('Verify Existing S3 Application') {
-            when {
-                expression { params.ACTION == 'CREATE' }
-            }
-            steps {
-                sh '''
-                    set -e
-
-                    echo "Checking that the existing application is present in S3..."
-
-                    aws s3api head-object \
-                        --bucket "${S3_BUCKET}" \
-                        --key "${S3_OBJECT_KEY}" \
-                        --region "${AWS_DEFAULT_REGION}"
-
-                    echo "Existing S3 application object verified."
-                '''
-            }
-        }
-
-        stage('Terraform CREATE Plan') {
-            when {
-                expression { params.ACTION == 'CREATE' }
-            }
-            steps {
-                dir("${TF_DIR}") {
-                    sh '''
-                        set -e
-
-                        echo "Creating Terraform CREATE plan..."
-
-                        terraform plan \
-                            -input=false \
-                            -out="${TF_PLAN}"
-
-                        terraform show -no-color "${TF_PLAN}" > create-plan.txt
-
-                        echo "Checking that the existing S3 bucket is not being destroyed..."
-
-                        if grep -q 'aws_s3_bucket.website_bucket.*will be destroyed' create-plan.txt; then
-                            echo "ERROR: Terraform is planning to destroy the existing S3 bucket."
-                            exit 1
-                        fi
-
-                        echo "S3 bucket destruction check passed."
-                    '''
-                }
-            }
-        }
-
-        stage('Terraform DESTROY Plan') {
-            when {
-                expression { params.ACTION == 'DESTROY' }
-            }
-            steps {
-                dir("${TF_DIR}") {
-                    sh '''
-                        set -e
-
-                        echo "Creating targeted DESTROY plan."
-                        echo "The S3 bucket and public access block will be retained."
-
-                        terraform plan \
-                            -input=false \
-                            -destroy \
-                            -target=aws_cloudfront_distribution.website_cdn \
-                            -target=aws_cloudfront_function.website_rewrite \
-                            -target=aws_cloudfront_origin_access_control.s3_oac \
-                            -target=aws_s3_bucket_policy.allow_cloudfront \
-                            -out="${TF_PLAN}"
-
-                        terraform show -no-color "${TF_PLAN}" > destroy-plan.txt
-
-                        echo "Checking that the S3 bucket is not being destroyed..."
-
-                        if grep -q 'aws_s3_bucket.website_bucket.*will be destroyed' destroy-plan.txt; then
-                            echo "ERROR: DESTROY plan includes the S3 bucket."
-                            exit 1
-                        fi
-
-                        if grep -q 'aws_s3_bucket_public_access_block.block_public.*will be destroyed' destroy-plan.txt; then
-                            echo "ERROR: DESTROY plan includes the public access block."
-                            exit 1
-                        fi
-
-                        echo "S3 retention checks passed."
-                    '''
-                }
-            }
-        }
-
-        stage('Manual Approval') {
+        stage('Terraform Plan') {
             steps {
                 script {
                     if (params.ACTION == 'CREATE') {
-                        input(
-                            message: 'You selected CREATE. Review the Terraform CREATE plan. Proceed?',
-                            ok: 'Approve CREATE'
-                        )
+                        dir("${TF_DIR}") {
+                            sh '''
+                                set -e
+
+                                echo "Creating Terraform plan..."
+
+                                terraform plan \
+                                    -input=false \
+                                    -out=tfplan
+
+                                terraform show -no-color tfplan > create-plan.txt
+
+                                cat create-plan.txt
+                            '''
+                        }
+                    } else if (params.ACTION == 'DESTROY') {
+                        dir("${TF_DIR}") {
+                            sh '''
+                                set -e
+
+                                echo "Creating Terraform destroy plan..."
+
+                                terraform plan \
+                                    -destroy \
+                                    -input=false \
+                                    -out=tfplan
+
+                                terraform show -no-color tfplan > destroy-plan.txt
+
+                                cat destroy-plan.txt
+                            '''
+                        }
                     } else {
-                        input(
-                            message: 'You selected DESTROY. This removes CloudFront infrastructure but retains the S3 bucket, application files and public access block. Review the DESTROY plan. Proceed?',
-                            ok: 'Approve DESTROY'
-                        )
+                        error("Invalid ACTION selected: ${params.ACTION}")
                     }
                 }
             }
         }
 
-        stage('Terraform Apply - CREATE') {
+        stage('Approval') {
+            steps {
+                script {
+                    def planFile = params.ACTION == 'CREATE' ?
+                        'create-plan.txt' : 'destroy-plan.txt'
+
+                    def planText = readFile("${TF_DIR}/${planFile}")
+
+                    echo """
+                    ==========================================
+                    INFRASTRUCTURE ACTION: ${params.ACTION}
+                    ==========================================
+
+                    TERRAFORM PLAN:
+
+                    ${planText}
+
+                    ==========================================
+                    """
+
+                    def approval = input(
+                        message: "Review the plan. Approve ${params.ACTION}?",
+                        ok: "Approve ${params.ACTION}",
+                        parameters: [
+                            booleanParam(
+                                name: 'CONFIRM',
+                                defaultValue: false,
+                                description: "Confirm ${params.ACTION} operation"
+                            )
+                        ]
+                    )
+
+                    if (approval != true) {
+                        error("${params.ACTION} was not approved.")
+                    }
+
+                    echo "${params.ACTION} approved."
+                }
+            }
+        }
+
+        stage('Terraform Apply') {
             when {
-                expression { params.ACTION == 'CREATE' }
+                expression {
+                    params.ACTION == 'CREATE'
+                }
             }
             steps {
                 dir("${TF_DIR}") {
@@ -223,40 +181,39 @@ pipeline {
                         terraform apply \
                             -input=false \
                             -auto-approve \
-                            "${TF_PLAN}"
-
-                        echo "CREATE completed successfully."
+                            tfplan
                     '''
                 }
             }
         }
 
-        stage('Terraform Apply - DESTROY') {
+        stage('Terraform Destroy') {
             when {
-                expression { params.ACTION == 'DESTROY' }
+                expression {
+                    params.ACTION == 'DESTROY'
+                }
             }
             steps {
                 dir("${TF_DIR}") {
                     sh '''
                         set -e
 
-                        echo "Applying targeted DESTROY plan..."
+                        echo "Executing DESTROY plan..."
 
                         terraform apply \
                             -input=false \
                             -auto-approve \
-                            "${TF_PLAN}"
-
-                        echo "CloudFront infrastructure destroyed."
-                        echo "S3 bucket and application files retained."
+                            tfplan
                     '''
                 }
             }
         }
 
-        stage('Terraform Output') {
+        stage('Terraform Outputs') {
             when {
-                expression { params.ACTION == 'CREATE' }
+                expression {
+                    params.ACTION == 'CREATE'
+                }
             }
             steps {
                 dir("${TF_DIR}") {
@@ -264,123 +221,151 @@ pipeline {
                         set -e
 
                         echo "Terraform outputs:"
+
                         terraform output
                     '''
                 }
             }
         }
 
-        stage('Website Health Check') {
+        stage('Check ALB Response') {
             when {
-                expression { params.ACTION == 'CREATE' }
+                expression {
+                    params.ACTION == 'CREATE'
+                }
             }
             steps {
                 dir("${TF_DIR}") {
-                    sh '''
-                        set -e
+                    script {
+                        def albDns = sh(
+                            script: 'terraform output -raw alb_dns_name',
+                            returnStdout: true
+                        ).trim()
 
-                        WEBSITE_URL=$(terraform output -raw cloudfront_application_url)
+                        if (!albDns) {
+                            error("ALB DNS output is empty.")
+                        }
 
-                        echo "Testing application:"
-                        echo "${WEBSITE_URL}"
+                        echo "Checking ALB: http://${albDns}"
 
-                        echo "Waiting for CloudFront application response..."
+                        withEnv(["ALB_DNS=${albDns}"]) {
+                            sh '''
+                                set -e
 
-                        for i in $(seq 1 40); do
+                                success=0
 
-                            if curl -fsSL \
-                                --connect-timeout 10 \
-                                --max-time 30 \
-                                "${WEBSITE_URL}" \
-                                -o /dev/null; then
+                                for i in $(seq 1 20); do
+                                    echo "ALB health check attempt $i"
 
-                                echo "SUCCESS: Application is accessible through CloudFront."
-                                exit 0
-                            fi
+                                    if curl -fsS \
+                                        --connect-timeout 10 \
+                                        --max-time 20 \
+                                        "http://${ALB_DNS}/health.html"; then
 
-                            echo "Attempt ${i}/40 failed. Waiting 30 seconds..."
-                            sleep 30
-                        done
+                                        success=1
+                                        break
+                                    fi
 
-                        echo "ERROR: CloudFront application health check failed."
-                        exit 1
-                    '''
+                                    sleep 15
+                                done
+
+                                if [ "$success" -ne 1 ]; then
+                                    echo "ALB health check failed."
+                                    exit 1
+                                fi
+
+                                echo "ALB health check successful."
+                            '''
+                        }
+                    }
                 }
             }
         }
 
-        stage('Verify S3 Retention') {
+        stage('Check CloudFront Response') {
             when {
-                expression { params.ACTION == 'DESTROY' }
+                expression {
+                    params.ACTION == 'CREATE'
+                }
             }
             steps {
-                sh '''
-                    set -e
+                dir("${TF_DIR}") {
+                    script {
+                        def cloudfrontDomain = sh(
+                            script: 'terraform output -raw cloudfront_domain_name',
+                            returnStdout: true
+                        ).trim()
 
-                    echo "Verifying that the S3 bucket still exists..."
+                        if (!cloudfrontDomain) {
+                            error("CloudFront domain output is empty.")
+                        }
 
-                    aws s3api head-bucket \
-                        --bucket "${S3_BUCKET}"
+                        echo "Checking CloudFront: https://${cloudfrontDomain}"
 
-                    echo "Verifying that the application object still exists..."
+                        withEnv(["CLOUDFRONT_DOMAIN=${cloudfrontDomain}"]) {
+                            sh '''
+                                set -e
 
-                    aws s3api head-object \
-                        --bucket "${S3_BUCKET}" \
-                        --key "${S3_OBJECT_KEY}" \
-                        --region "${AWS_DEFAULT_REGION}"
+                                success=0
 
-                    echo "SUCCESS: S3 bucket and application file are retained."
-                '''
+                                for i in $(seq 1 20); do
+                                    echo "CloudFront check attempt $i"
+
+                                    if curl -fsS \
+                                        --connect-timeout 10 \
+                                        --max-time 30 \
+                                        "https://${CLOUDFRONT_DOMAIN}/"; then
+
+                                        success=1
+                                        break
+                                    fi
+
+                                    sleep 20
+                                done
+
+                                if [ "$success" -ne 1 ]; then
+                                    echo "CloudFront response check failed."
+                                    exit 1
+                                fi
+
+                                echo "CloudFront response check successful."
+                            '''
+                        }
+                    }
+                }
             }
         }
     }
 
     post {
         success {
-            script {
-                if (params.ACTION == 'CREATE') {
-                    echo '''
-                    ==========================================
-                    CREATE PIPELINE SUCCESSFUL
-                    ==========================================
-                    CloudFront infrastructure created.
-                    Existing S3 bucket retained.
-                    Application health check completed.
-                    ==========================================
-                    '''
-                } else {
-                    echo '''
-                    ==========================================
-                    DESTROY PIPELINE SUCCESSFUL
-                    ==========================================
-                    CloudFront infrastructure removed.
-                    S3 bucket retained.
-                    Application files retained.
-                    Public access block retained.
-                    ==========================================
-                    '''
-                }
-            }
+            echo """
+            ==========================================
+            PIPELINE COMPLETED SUCCESSFULLY
+            ACTION: ${params.ACTION}
+            BUILD: ${env.BUILD_NUMBER}
+            ==========================================
+            """
         }
 
         failure {
-            echo '''
+            echo """
             ==========================================
             PIPELINE FAILED
+            ACTION: ${params.ACTION}
+            BUILD: ${env.BUILD_NUMBER}
+            Check console output.
             ==========================================
-            Check the Jenkins console output.
-            Check the Terraform plan and AWS resources.
-            No automatic rollback is performed.
-            ==========================================
-            '''
+            """
         }
 
         aborted {
-            echo 'Pipeline was aborted. Check the Terraform state and AWS resources before retrying.'
+            echo "Pipeline aborted. ACTION: ${params.ACTION}"
         }
 
         always {
-            echo "Pipeline finished. ACTION=${params.ACTION}"
+            echo "Pipeline execution finished. ACTION: ${params.ACTION}"
         }
     }
 }
+```
