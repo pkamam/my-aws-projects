@@ -37,8 +37,8 @@ pipeline {
                     else
                         echo "Installing Terraform ${TF_VERSION}"
 
-                        sudo apt-get update
-                        sudo apt-get install -y wget unzip
+                        sudo yum update -y
+                        sudo yum install -y wget unzip
 
                         wget -q \
                           https://releases.hashicorp.com/terraform/${TF_VERSION}/terraform_${TF_VERSION}_linux_amd64.zip \
