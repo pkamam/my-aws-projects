@@ -4,7 +4,7 @@ pipeline {
 
     environment {
         AWS_DEFAULT_REGION = 'us-east-1'
-        TF_DIR              = 'terraform'
+        TF_DIR              = '.'
         TF_IN_AUTOMATION    = 'true'
         TF_VERSION          = '1.14.3'
     }
