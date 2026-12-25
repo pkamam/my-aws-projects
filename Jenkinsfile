@@ -1,259 +1,260 @@
 
-terraform {
-  required_version = ">= 1.5.0"
+pipeline {
+    agent any
 
-  required_providers {
-    aws = {
-      source  = "hashicorp/aws"
-      version = "~> 6.0"
+    options {
+        skipDefaultCheckout(true)
+        timestamps()
+        disableConcurrentBuilds()
+        timeout(time: 60, unit: 'MINUTES')
     }
-  }
-}
 
-provider "aws" {
-  region = "us-east-1"
-}
+    parameters {
+        choice(
+            name: 'ACTION',
+            choices: ['CREATE', 'DESTROY'],
+            description: 'Choose CREATE to provision infrastructure or DESTROY to remove it.'
+        )
+    }
 
-# --------------------------------------------------
-# VARIABLES
-# --------------------------------------------------
+    environment {
+        REPO_URL       = 'git@github.com:pkamam/my-aws-projects.git'
+        BRANCH         = 'main'
+        CREDENTIALS_ID = 'github-ssh-key'
 
-variable "bucket_name" {
-  description = "Existing S3 bucket containing the website"
-  type        = string
-  default     = "pkamam-static-website-bucket-2026"
-}
+        AWS_DEFAULT_REGION = 'us-east-1'
+        TF_DIR             = '.'
+        TF_IN_AUTOMATION   = 'true'
+    }
 
-# --------------------------------------------------
-# EXISTING S3 BUCKET
-# Keep the existing Terraform resource address so
-# Terraform manages the existing bucket.
-# --------------------------------------------------
+    stages {
 
-resource "aws_s3_bucket" "web_bucket" {
-  bucket        = var.bucket_name
-  force_destroy = false
+        stage('Git Checkout') {
+            steps {
+                echo 'Checking out source code from GitHub...'
 
-  tags = {
-    Name        = "static-website-bucket"
-    Project     = "StaticWebsite"
-    Environment = "Learning"
-    ManagedBy   = "Terraform"
-  }
-}
+                checkout([
+                    $class: 'GitSCM',
+                    branches: [[name: "*/${BRANCH}"]],
+                    userRemoteConfigs: [[
+                        url: "${REPO_URL}",
+                        credentialsId: "${CREDENTIALS_ID}"
+                    ]]
+                ])
 
-# --------------------------------------------------
-# S3 BLOCK PUBLIC ACCESS
-# The bucket remains private.
-# CloudFront accesses objects through OAC.
-# --------------------------------------------------
+                sh '''
+                    echo "Current directory:"
+                    pwd
 
-resource "aws_s3_bucket_public_access_block" "block_public" {
-  bucket = aws_s3_bucket.web_bucket.id
+                    echo "Repository files:"
+                    ls -la
 
-  block_public_acls       = true
-  block_public_policy     = true
-  ignore_public_acls      = true
-  restrict_public_buckets = true
-}
-
-# --------------------------------------------------
-# CLOUDFRONT ORIGIN ACCESS CONTROL (OAC)
-# CloudFront signs requests to S3 using SigV4.
-# --------------------------------------------------
-
-resource "aws_cloudfront_origin_access_control" "s3_oac" {
-  name                              = "frozen-yogurt-s3-oac"
-  description                       = "OAC for private Frozen Yogurt Shop S3 bucket"
-  origin_access_control_origin_type = "s3"
-  signing_behavior                  = "always"
-  signing_protocol                  = "sigv4"
-}
-
-# --------------------------------------------------
-# CLOUDFRONT FUNCTION
-# Rewrite:
-# /frozenyogurtshop
-# /frozenyogurtshop/
-# To:
-# /frozenyogurtshop/index.html
-# --------------------------------------------------
-
-resource "aws_cloudfront_function" "website_rewrite" {
-  name    = "frozen-yogurt-shop-url-rewrite"
-  runtime = "cloudfront-js-2.0"
-  comment = "Rewrite Frozen Yogurt Shop directory URL to index.html"
-  publish = true
-
-  code = <<-EOT
-    function handler(event) {
-        var request = event.request;
-
-        if (
-            request.uri === "/frozenyogurtshop" ||
-            request.uri === "/frozenyogurtshop/"
-        ) {
-            request.uri = "/frozenyogurtshop/index.html";
+                    echo "Git commit:"
+                    git log -1 --oneline
+                '''
+            }
         }
 
-        return request;
+        stage('Check Prerequisites') {
+            steps {
+                sh '''
+                    set -e
+
+                    echo "Checking Terraform..."
+                    terraform version
+
+                    echo "Checking AWS CLI..."
+                    aws --version
+
+                    echo "Checking AWS identity..."
+                    aws sts get-caller-identity
+
+                    echo "Checking Terraform files..."
+                    test -f main.tf
+                    test -f backend.tf
+
+                    echo "Prerequisites check completed."
+                '''
+            }
+        }
+
+        stage('Terraform Init') {
+            steps {
+                dir("${TF_DIR}") {
+                    sh '''
+                        terraform init -input=false
+                    '''
+                }
+            }
+        }
+
+        stage('Terraform Format Check') {
+            steps {
+                dir("${TF_DIR}") {
+                    sh '''
+                        terraform fmt -check -recursive
+                    '''
+                }
+            }
+        }
+
+        stage('Terraform Validate') {
+            steps {
+                dir("${TF_DIR}") {
+                    sh '''
+                        terraform validate
+                    '''
+                }
+            }
+        }
+
+        stage('Terraform Plan') {
+            when {
+                expression {
+                    params.ACTION == 'CREATE'
+                }
+            }
+            steps {
+                dir("${TF_DIR}") {
+                    sh '''
+                        terraform plan \
+                            -input=false \
+                            -out=tfplan
+                    '''
+                }
+            }
+        }
+
+        stage('Manual Approval') {
+            steps {
+                script {
+                    if (params.ACTION == 'CREATE') {
+                        input(
+                            message: 'You selected CREATE. Review the Terraform plan before approving. Proceed?',
+                            ok: 'Approve CREATE'
+                        )
+                    } else {
+                        input(
+                            message: 'WARNING: You selected DESTROY. This will remove Terraform-managed infrastructure. Are you absolutely sure?',
+                            ok: 'Approve DESTROY'
+                        )
+                    }
+                }
+            }
+        }
+
+        stage('Terraform Apply') {
+            when {
+                expression {
+                    params.ACTION == 'CREATE'
+                }
+            }
+            steps {
+                dir("${TF_DIR}") {
+                    sh '''
+                        terraform apply \
+                            -input=false \
+                            -auto-approve \
+                            tfplan
+                    '''
+                }
+            }
+        }
+
+        stage('Terraform Destroy') {
+            when {
+                expression {
+                    params.ACTION == 'DESTROY'
+                }
+            }
+            steps {
+                dir("${TF_DIR}") {
+                    sh '''
+                        terraform destroy \
+                            -input=false \
+                            -auto-approve
+                    '''
+                }
+            }
+        }
+
+        stage('Terraform Output') {
+            when {
+                expression {
+                    params.ACTION == 'CREATE'
+                }
+            }
+            steps {
+                dir("${TF_DIR}") {
+                    sh '''
+                        echo "Terraform outputs:"
+                        terraform output
+                    '''
+                }
+            }
+        }
+
+        stage('Website Health Check') {
+            when {
+                expression {
+                    params.ACTION == 'CREATE'
+                }
+            }
+            steps {
+                dir("${TF_DIR}") {
+                    sh '''
+                        set -e
+
+                        WEBSITE_URL=$(terraform output -raw cloudfront_url)
+
+                        echo "CloudFront URL: ${WEBSITE_URL}"
+
+                        echo "Waiting for CloudFront and website deployment..."
+
+                        for i in $(seq 1 40); do
+                            if curl -fsS \
+                                --connect-timeout 10 \
+                                "${WEBSITE_URL}/health.html" \
+                                -o /dev/null; then
+
+                                echo "Website health check successful."
+                                exit 0
+                            fi
+
+                            echo "Attempt ${i}/40 failed. Waiting 30 seconds..."
+                            sleep 30
+                        done
+
+                        echo "Website health check failed."
+                        exit 1
+                    '''
+                }
+            }
+        }
     }
-  EOT
-}
 
-# --------------------------------------------------
-# CLOUDFRONT DISTRIBUTION
-# S3 is the origin. No ALB or EC2 is required.
-# --------------------------------------------------
+    post {
+        success {
+            echo "======================================"
+            echo "PIPELINE SUCCESSFUL"
+            echo "Selected action: ${params.ACTION}"
+            echo "======================================"
+        }
 
-resource "aws_cloudfront_distribution" "website_cdn" {
-  enabled         = true
-  is_ipv6_enabled = true
-  comment         = "CloudFront distribution for Frozen Yogurt Shop"
-  price_class     = "PriceClass_100"
+        failure {
+            echo "======================================"
+            echo "PIPELINE FAILED"
+            echo "Selected action: ${params.ACTION}"
+            echo "Check the Jenkins console output."
+            echo "======================================"
+        }
 
-  default_root_object = "index.html"
+        aborted {
+            echo "Pipeline was aborted by the user."
+        }
 
-  origin {
-    domain_name              = aws_s3_bucket.web_bucket.bucket_regional_domain_name
-    origin_id                = "frozen-yogurt-s3-origin"
-    origin_access_control_id = aws_cloudfront_origin_access_control.s3_oac.id
-
-    s3_origin_config {
-      origin_access_identity = ""
+        always {
+            echo "Pipeline execution completed."
+        }
     }
-  }
-
-  default_cache_behavior {
-    target_origin_id       = "frozen-yogurt-s3-origin"
-    viewer_protocol_policy = "redirect-to-https"
-
-    allowed_methods = [
-      "GET",
-      "HEAD",
-      "OPTIONS"
-    ]
-
-    cached_methods = [
-      "GET",
-      "HEAD"
-    ]
-
-    cache_policy_id = "658327ea-f89d-4fab-a63d-7e88639e58f6"
-
-    compress = true
-
-    function_association {
-      event_type   = "viewer-request"
-      function_arn = aws_cloudfront_function.website_rewrite.arn
-    }
-  }
-
-  restrictions {
-    geo_restriction {
-      restriction_type = "none"
-    }
-  }
-
-  viewer_certificate {
-    cloudfront_default_certificate = true
-  }
-
-  depends_on = [
-    aws_s3_bucket_public_access_block.block_public
-  ]
-
-  tags = {
-    Name        = "frozen-yogurt-cloudfront"
-    Project     = "StaticWebsite"
-    Environment = "Learning"
-    ManagedBy   = "Terraform"
-  }
 }
-
-# --------------------------------------------------
-# S3 BUCKET POLICY
-# Allow ONLY this CloudFront distribution to read
-# objects from the private S3 bucket.
-# --------------------------------------------------
-
-data "aws_iam_policy_document" "cloudfront_s3_access" {
-  statement {
-    sid    = "AllowCloudFrontServicePrincipalReadOnly"
-    effect = "Allow"
-
-    principals {
-      type        = "Service"
-      identifiers = ["cloudfront.amazonaws.com"]
-    }
-
-    actions = [
-      "s3:GetObject"
-    ]
-
-    resources = [
-      "${aws_s3_bucket.web_bucket.arn}/*"
-    ]
-
-    condition {
-      test     = "StringEquals"
-      variable = "AWS:SourceArn"
-
-      values = [
-        aws_cloudfront_distribution.website_cdn.arn
-      ]
-    }
-  }
-}
-
-resource "aws_s3_bucket_policy" "allow_cloudfront" {
-  bucket = aws_s3_bucket.web_bucket.id
-  policy = data.aws_iam_policy_document.cloudfront_s3_access.json
-}
-
-# --------------------------------------------------
-# STATE MIGRATION
-# Preserve the existing bucket policy state address.
-# Avoid Terraform treating the old policy as a
-# completely separate resource.
-# --------------------------------------------------
-
-moved {
-  from = aws_s3_bucket_policy.allow_vpce_only
-  to   = aws_s3_bucket_policy.allow_cloudfront
-}
-
-# --------------------------------------------------
-# OUTPUTS
-# --------------------------------------------------
-
-output "s3_bucket_name" {
-  description = "Existing private S3 bucket name"
-  value       = aws_s3_bucket.web_bucket.bucket
-}
-
-output "cloudfront_domain_name" {
-  description = "CloudFront distribution domain"
-  value       = aws_cloudfront_distribution.website_cdn.domain_name
-}
-
-output "cloudfront_url" {
-  description = "CloudFront HTTPS distribution URL"
-  value       = "https://${aws_cloudfront_distribution.website_cdn.domain_name}"
-}
-
-output "cloudfront_application_url" {
-  description = "Final Frozen Yogurt Shop application URL"
-  value       = "https://${aws_cloudfront_distribution.website_cdn.domain_name}/frozenyogurtshop"
-}
-
-output "cloudfront_distribution_id" {
-  description = "CloudFront distribution ID"
-  value       = aws_cloudfront_distribution.website_cdn.id
-}
-
-output "s3_object_path" {
-  description = "Application index file in S3"
-  value       = "s3://${aws_s3_bucket.web_bucket.bucket}/frozenyogurtshop/index.html"
-}
-
