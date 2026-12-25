@@ -2,127 +2,189 @@
 pipeline {
     agent any
 
-    environment {
-        AWS_DEFAULT_REGION = 'us-east-1'
-        TF_DIR              = '.'
-        TF_IN_AUTOMATION    = 'true'
-        TF_VERSION          = '1.14.3'
-    }
-
     options {
         timestamps()
         disableConcurrentBuilds()
+        skipDefaultCheckout(true)
+        timeout(time: 45, unit: 'MINUTES')
+    }
+
+    environment {
+        GIT_URL = 'git@github.com:pkamam/my-aws-projects.git'
+        GIT_BRANCH = 'main'
+        GIT_CREDENTIALS = 'github-ssh-key'
+
+        AWS_DEFAULT_REGION = 'us-east-1'
+
+        TF_DIR = '.'
+        TF_IN_AUTOMATION = 'true'
+
+        INFRA_ACTION = 'UNKNOWN'
     }
 
     stages {
 
-        // 1. Clone Git repository
+        // 1. Git checkout
         stage('Git Checkout') {
             steps {
-                git branch: 'main',
-                    credentialsId: 'github-ssh-key',
-                    url: 'git@github.com:pkamam/my-aws-projects.git'
+                git branch: "${GIT_BRANCH}",
+                    credentialsId: "${GIT_CREDENTIALS}",
+                    url: "${GIT_URL}"
             }
         }
 
-        // 2. Install Terraform
+        // 2. Check repository
+        stage('Repository Check') {
+            steps {
+                sh '''
+                    echo "Current workspace:"
+                    pwd
+
+                    echo "Repository files:"
+                    ls -la
+
+                    echo "Terraform files:"
+                    find . -maxdepth 1 -name "*.tf" -type f
+                '''
+            }
+        }
+
+        // 3. Terraform installation
         stage('Terraform Installation') {
             steps {
                 sh '''
                     set -e
 
-                    if command -v terraform >/dev/null 2>&1; then
-                        echo "Terraform is already installed"
-                        terraform --version
-                    else
-                        echo "Installing Terraform ${TF_VERSION}"
+                    if ! command -v terraform >/dev/null 2>&1; then
+                        echo "Installing Terraform..."
 
-                        sudo yum update -y
                         sudo yum install -y wget unzip
 
                         wget -q \
-                          https://releases.hashicorp.com/terraform/${TF_VERSION}/terraform_${TF_VERSION}_linux_amd64.zip \
+                          https://releases.hashicorp.com/terraform/1.14.3/terraform_1.14.3_linux_amd64.zip \
                           -O /tmp/terraform.zip
 
-                        unzip -o /tmp/terraform.zip -d /tmp
+                        sudo unzip -o /tmp/terraform.zip -d /usr/local/bin/
 
-                        sudo install -m 0755 \
-                          /tmp/terraform /usr/local/bin/terraform
-
-                        rm -f /tmp/terraform.zip /tmp/terraform
-
-                        terraform --version
+                        sudo chmod +x /usr/local/bin/terraform
                     fi
+
+                    terraform --version
                 '''
             }
         }
 
-        // 3. Check Terraform and AWS CLI
+        // 4. Prerequisite verification
         stage('Prerequisite Check') {
             steps {
                 sh '''
+                    set -e
+
+                    echo "Checking Git..."
                     git --version
+
+                    echo "Checking Terraform..."
                     terraform --version
+
+                    echo "Checking AWS CLI..."
                     aws --version
+
+                    echo "Checking AWS identity..."
                     aws sts get-caller-identity
                 '''
             }
         }
 
-        // 4. Initialize Terraform
+        // 5. Terraform initialization
         stage('Terraform Init') {
             steps {
                 dir("${TF_DIR}") {
-                    sh 'terraform init -input=false'
-                }
-            }
-        }
-
-        // 5. Check Terraform formatting
-        stage('Terraform Format') {
-            steps {
-                dir("${TF_DIR}") {
-                    sh 'terraform fmt -check -recursive'
-                }
-            }
-        }
-
-        // 6. Validate Terraform files
-        stage('Terraform Validate') {
-            steps {
-                dir("${TF_DIR}") {
-                    sh 'terraform validate'
-                }
-            }
-        }
-
-        // 7. Check Terraform providers
-        stage('Terraform Providers') {
-            steps {
-                dir("${TF_DIR}") {
-                    sh 'terraform providers'
-                }
-            }
-        }
-
-        // 8. Generate Terraform plan
-        stage('Terraform Plan') {
-            steps {
-                dir("${TF_DIR}") {
                     sh '''
-                        terraform plan \
-                            -input=false \
-                            -out=tfplan
+                        set -e
+
+                        terraform init -input=false
+
+                        echo "Terraform initialization completed."
                     '''
                 }
             }
         }
 
-        // 9. Display Terraform plan
-        stage('Terraform Show') {
+        // 6. Terraform formatting
+        stage('Terraform Format') {
             steps {
                 dir("${TF_DIR}") {
-                    sh 'terraform show tfplan'
+                    sh '''
+                        set -e
+
+                        terraform fmt -check -recursive
+
+                        echo "Terraform formatting successful."
+                    '''
+                }
+            }
+        }
+
+        // 7. Terraform validation
+        stage('Terraform Validate') {
+            steps {
+                dir("${TF_DIR}") {
+                    sh '''
+                        set -e
+
+                        terraform validate
+
+                        echo "Terraform validation successful."
+                    '''
+                }
+            }
+        }
+
+        // 8. Terraform plan
+        stage('Terraform Plan') {
+            steps {
+                dir("${TF_DIR}") {
+                    sh '''
+                        set -e
+
+                        terraform plan \
+                            -input=false \
+                            -out=tfplan
+
+                        echo "Terraform plan generated."
+                    '''
+                }
+            }
+        }
+
+        // 9. Determine infrastructure lifecycle
+        stage('Determine Lifecycle') {
+            steps {
+                dir("${TF_DIR}") {
+                    script {
+
+                        def resources = sh(
+                            script: '''
+                                terraform state list 2>/dev/null || true
+                            ''',
+                            returnStdout: true
+                        ).trim()
+
+                        if (resources) {
+
+                            env.INFRA_ACTION = 'DESTROY'
+
+                            echo "Existing Terraform resources found."
+                            echo "Selected action: DESTROY"
+
+                        } else {
+
+                            env.INFRA_ACTION = 'CREATE'
+
+                            echo "No managed Terraform resources found."
+                            echo "Selected action: CREATE"
+                        }
+                    }
                 }
             }
         }
@@ -130,56 +192,213 @@ pipeline {
         // 10. Manual approval
         stage('Manual Approval') {
             steps {
-                timeout(time: 15, unit: 'MINUTES') {
-                    input message: 'Approve AWS resource creation?',
-                          ok: 'Proceed'
+                script {
+
+                    timeout(time: 15, unit: 'MINUTES') {
+
+                        input(
+                            message: """
+                            Infrastructure action: ${env.INFRA_ACTION}
+
+                            CREATE: Create AWS infrastructure.
+
+                            DESTROY: Delete Terraform-managed infrastructure.
+
+                            Do you want to continue?
+                            """,
+                            ok: 'Proceed'
+                        )
+                    }
                 }
             }
         }
 
-        // 11. Apply Terraform configuration
+        // 11. Create infrastructure
         stage('Terraform Apply') {
+            when {
+                expression {
+                    env.INFRA_ACTION == 'CREATE'
+                }
+            }
+
             steps {
                 dir("${TF_DIR}") {
                     sh '''
+                        set -e
+
                         terraform apply \
                             -input=false \
-                            -auto-approve tfplan
+                            -auto-approve \
+                            tfplan
+
+                        echo "Infrastructure created successfully."
                     '''
                 }
             }
         }
 
-        // 12. Verify Terraform state
-        stage('Terraform State List') {
+        // 12. Destroy infrastructure
+        stage('Terraform Destroy') {
+            when {
+                expression {
+                    env.INFRA_ACTION == 'DESTROY'
+                }
+            }
+
             steps {
                 dir("${TF_DIR}") {
-                    sh 'terraform state list'
+                    sh '''
+                        set -e
+
+                        terraform destroy \
+                            -input=false \
+                            -auto-approve
+
+                        echo "Infrastructure destroyed successfully."
+                    '''
                 }
             }
         }
 
-        // 13. Display Terraform outputs
-        stage('Terraform Output') {
+        // 13. Display outputs
+        stage('Terraform Outputs') {
+            when {
+                expression {
+                    env.INFRA_ACTION == 'CREATE'
+                }
+            }
+
             steps {
                 dir("${TF_DIR}") {
-                    sh 'terraform output'
+                    sh '''
+                        set -e
+
+                        echo "================================"
+                        echo "ALB DNS"
+                        echo "================================"
+
+                        terraform output -raw alb_dns_name
+
+                        echo "================================"
+                        echo "CloudFront Website URL"
+                        echo "================================"
+
+                        terraform output -raw cloudfront_url
+                    '''
+                }
+            }
+        }
+
+        // 14. Test ALB
+        stage('Check ALB Response') {
+            when {
+                expression {
+                    env.INFRA_ACTION == 'CREATE'
+                }
+            }
+
+            steps {
+                dir("${TF_DIR}") {
+                    sh '''
+                        set -e
+
+                        ALB_URL=$(terraform output -raw alb_dns_name)
+
+                        echo "Testing ALB..."
+
+                        for i in $(seq 1 20); do
+
+                            HTTP_CODE=$(curl -sS \
+                                -o /tmp/alb-response.txt \
+                                -w "%{http_code}" \
+                                "http://${ALB_URL}/frozenyogurtshop" || true)
+
+                            echo "ALB HTTP status: ${HTTP_CODE}"
+
+                            if [ "$HTTP_CODE" = "200" ]; then
+                                echo "ALB response successful."
+                                cat /tmp/alb-response.txt
+                                exit 0
+                            fi
+
+                            sleep 15
+                        done
+
+                        echo "ALB health check failed."
+                        exit 1
+                    '''
+                }
+            }
+        }
+
+        // 15. Test CloudFront
+        stage('Check CloudFront Response') {
+            when {
+                expression {
+                    env.INFRA_ACTION == 'CREATE'
+                }
+            }
+
+            steps {
+                dir("${TF_DIR}") {
+                    sh '''
+                        set -e
+
+                        CF_URL=$(terraform output -raw cloudfront_url)
+
+                        echo "Testing CloudFront..."
+                        echo "URL: ${CF_URL}"
+
+                        for i in $(seq 1 20); do
+
+                            HTTP_CODE=$(curl -sS \
+                                -o /tmp/cloudfront-response.txt \
+                                -w "%{http_code}" \
+                                "${CF_URL}/frozenyogurtshop" || true)
+
+                            echo "CloudFront HTTP status: ${HTTP_CODE}"
+
+                            if [ "$HTTP_CODE" = "200" ]; then
+                                echo "CloudFront response successful."
+                                cat /tmp/cloudfront-response.txt
+                                exit 0
+                            fi
+
+                            sleep 30
+                        done
+
+                        echo "CloudFront response check failed."
+                        exit 1
+                    '''
                 }
             }
         }
     }
 
     post {
+
         success {
-            echo 'Terraform provisioning successful!'
+            echo """
+            ====================================
+            PIPELINE SUCCESSFUL
+            Infrastructure action: ${env.INFRA_ACTION}
+            ====================================
+            """
         }
 
         failure {
-            echo 'Terraform pipeline failed!'
+            echo """
+            ====================================
+            PIPELINE FAILED
+            Infrastructure action: ${env.INFRA_ACTION}
+            Check console output for errors.
+            ====================================
+            """
         }
 
         always {
-            echo 'Pipeline execution completed.'
+            echo "Pipeline execution completed."
         }
     }
 }
+
