@@ -3,7 +3,7 @@ pipeline {
     agent any
 
     environment {
-        AWS_DEFAULT_REGION = 'ap-south-1'
+        AWS_DEFAULT_REGION = 'us-east-1'
         TF_DIR              = 'terraform'
         TF_IN_AUTOMATION    = 'true'
     }
@@ -20,7 +20,7 @@ pipeline {
             steps {
                 git branch: 'main',
                     credentialsId: 'github-ssh-key',
-                    url: 'git@github.com:your-org/aws-infra.git'
+                    url: 'git@github.com:pkamam/my-aws-projects.git'
             }
         }
 
